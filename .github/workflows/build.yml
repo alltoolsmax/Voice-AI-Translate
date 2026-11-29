@@ -1,0 +1,175 @@
+name: Build Voice AI Translate
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: publish
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-vat
+  cancel-in-progress: false
+
+jobs:
+  selftest:
+    name: Tự kiểm tra mô hình offline (Whisper + NLLB)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: unpack
+        shell: bash
+        env:
+          BUILD_KEY: ${{ secrets.BUILD_KEY }}
+        run: node unpack.mjs source.bin .
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm install --no-audit --no-fund
+      - uses: actions/checkout@v4
+        with: { repository: alltoolsmax/voice-ai-mac-build, path: voice-src }
+      - name: unpack
+        shell: bash
+        env:
+          BUILD_KEY: ${{ secrets.BUILD_KEY }}
+        run: node unpack.mjs voice-src/source.bin voice-src
+      - uses: astral-sh/setup-uv@v5
+      - name: Đóng gói máy đọc offline (VieNeu-TTS / Supertonic / Kokoro)
+        run: bash engine/build_ci.sh
+      - name: Chạy app ở chế độ tự kiểm tra (tải mô hình, nghe file tiếng Anh mẫu, dịch sang tiếng Việt)
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq xvfb libgbm1 libasound2t64 >/dev/null || true
+          python3 tools/ci/mock_voiceai.py &
+          xvfb-run -a npx electron . --selftest --no-sandbox 2>&1 | tee selftest.log | grep -E "SELFTEST|\[renderer\]|\[hf" | tail -60
+          grep -q 'SELFTEST {"ok":true' selftest.log
+          grep -Eq '"voiceaiBytes":[1-9]' selftest.log
+          grep -Eq '"localVi":[1-9]' selftest.log
+          grep -Eq '"localEn":[1-9]' selftest.log
+
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: win
+          - os: macos-15
+            name: mac
+            arch: arm64
+            label: apple
+          - os: macos-15-intel
+            name: mac
+            arch: x64
+            label: intel
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: unpack
+        shell: bash
+        env:
+          BUILD_KEY: ${{ secrets.BUILD_KEY }}
+        run: node unpack.mjs source.bin .
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm install --no-audit --no-fund
+      - uses: actions/checkout@v4
+        with: { repository: alltoolsmax/voice-ai-mac-build, path: voice-src }
+      - name: unpack
+        shell: bash
+        env:
+          BUILD_KEY: ${{ secrets.BUILD_KEY }}
+        run: node unpack.mjs voice-src/source.bin voice-src
+      - uses: astral-sh/setup-uv@v5
+      - name: Đóng gói máy đọc offline
+        shell: bash
+        run: |
+          bash engine/build_ci.sh
+          EXE=engine/dist/vat-voice/vat-voice; [ -f "$EXE.exe" ] && EXE="$EXE.exe"
+          "$EXE" --port 18799 --data "$RUNNER_TEMP/vatv" > engine-smoke.log 2>&1 &
+          for i in $(seq 1 60); do curl -sf http://127.0.0.1:18799/health && break; sleep 2; done
+          curl -sf http://127.0.0.1:18799/health || { cat engine-smoke.log; exit 1; }
+          kill %1 || true
+      - name: Tạo icon
+        run: npm i --no-save sharp png2icons && node tools/make-icons.js
+      - name: Build Windows
+        if: matrix.name == 'win'
+        shell: bash
+        run: |
+          npx electron-builder --win nsis --x64 --publish never
+          mkdir -p dist/downloads
+          cp dist/VoiceAITranslate-Setup-*.exe dist/downloads/voice_ai_translate_win.exe
+          (cd dist/downloads && 7z a -tzip voice_ai_translate_win.zip voice_ai_translate_win.exe >/dev/null)
+          ls -la dist/downloads
+      - name: Build macOS
+        if: matrix.name == 'mac'
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: |
+          for TRY in 1 2 3; do
+            npx electron-builder --mac dmg --${{ matrix.arch }} --publish never && break
+            [ $TRY = 3 ] && exit 1
+            echo "Đóng gói lỗi, thử lại…"; hdiutil info | grep -o '/dev/disk[0-9]*' | sort -u | xargs -n1 hdiutil detach -force 2>/dev/null; sleep 15
+          done
+          mkdir -p dist/downloads
+          cp dist/VoiceAITranslate-*-${{ matrix.arch }}.dmg dist/downloads/voice_ai_translate_mac_${{ matrix.label }}.dmg
+          ls -la dist/downloads
+      - name: Đưa lên Releases
+        if: inputs.publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v$(node -p "require('./package.json').version")"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Voice AI Translate $TAG" --notes "Voice AI Translate - Mr. Huỳnh $TAG" --target "${{ github.sha }}" || sleep 10
+          gh release upload "$TAG" dist/downloads/* --clobber
+          gh release edit "$TAG" --latest || true
+
+  mac-zip:
+    name: Gói zip Mac (2 chip)
+    needs: build
+    if: inputs.publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: unpack
+        if: inputs.publish
+        shell: bash
+        env:
+          BUILD_KEY: ${{ secrets.BUILD_KEY }}
+        run: node unpack.mjs source.bin .
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v$(node -p "require('./package.json').version")"
+          mkdir -p z && gh release download "$TAG" -D z -p "voice_ai_translate_mac_*.dmg" --clobber
+          (cd z && zip -0 voice_ai_translate_mac.zip voice_ai_translate_mac_apple.dmg voice_ai_translate_mac_intel.dmg)
+          gh release upload "$TAG" z/voice_ai_translate_mac.zip --clobber
+
+  web:
+    name: Bản web
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: unpack
+        shell: bash
+        env:
+          BUILD_KEY: ${{ secrets.BUILD_KEY }}
+        run: node unpack.mjs source.bin .
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm install --no-audit --no-fund --ignore-scripts && node tools/copy-vendor.js && node tools/build-web.js
+      - name: Đóng gói & đưa lên Releases
+        if: inputs.publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd dist-web && zip -qr ../voice_ai_translate_web.zip .)
+          TAG="v$(node -p "require('./package.json').version")"
+          sleep 20
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Voice AI Translate $TAG" --notes "Voice AI Translate - Mr. Huỳnh $TAG" --target "${{ github.sha }}" || sleep 10
+          gh release upload "$TAG" voice_ai_translate_web.zip --clobber
